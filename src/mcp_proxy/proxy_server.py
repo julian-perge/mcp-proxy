@@ -5,6 +5,7 @@ This server is created independent of any transport mechanism.
 
 import json
 import logging
+import os
 import typing as t
 
 from mcp import server, types
@@ -193,4 +194,46 @@ async def create_proxy_server(remote_app: ClientSession) -> server.Server[object
 
         app.request_handlers[types.CompleteRequest] = _complete
 
+    if log_setting := os.environ.get("MCP_PROXY_LOG_PAYLOADS"):
+        if log_setting.lower() not in ("1", "true", "yes"):
+            # Any other value is treated as a file path to append payload logs to.
+            file_handler = logging.FileHandler(log_setting, encoding="utf-8")
+            file_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+            logger.addHandler(file_handler)
+            logger.setLevel(logging.INFO)
+        logger.warning("MCP_PROXY_LOG_PAYLOADS set: request/response payloads will be logged")
+        _wrap_handlers_with_logging(app)
     return app
+
+
+def _fmt(obj: t.Any) -> str:  # noqa: ANN401
+    """Serialize a request/result for logging, in full."""
+    try:
+        dump = obj.model_dump(mode="json", exclude_none=True)
+        text = json.dumps(dump, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        text = repr(obj)
+    return text
+
+
+def _wrap_handlers_with_logging(app: server.Server[object]) -> None:
+    """Log every request handled by the proxy and the response from the remote server."""
+    for req_type, handler in list(app.request_handlers.items()):
+
+        def make(
+            name: str,
+            inner: t.Callable[..., t.Awaitable[types.ServerResult]],
+        ) -> t.Callable[..., t.Awaitable[types.ServerResult]]:
+            async def wrapped(req: t.Any) -> types.ServerResult:  # noqa: ANN401
+                logger.info("-> %s %s", name, _fmt(req))
+                try:
+                    result = await inner(req)
+                except Exception:
+                    logger.exception("<- %s raised", name)
+                    raise
+                logger.info("<- %s %s", name, _fmt(result))
+                return result
+
+            return wrapped
+
+        app.request_handlers[req_type] = make(req_type.__name__, handler)
